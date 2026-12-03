@@ -49,15 +49,21 @@ export type SceneData = {
   render?: { file: ComfyFile; prompt: string; generatedAt: number; from?: string };
   /** The clip that arrives at this scene from its parent. */
   video?: ComfyFile;
+  /** The length picked for this scene's single-frame clip; unset means the model's standard length. */
+  singleSeconds?: SingleSeconds;
   /**
    * What the clip was made from, so it can be flagged out of date. `mode` is "flf2v" (from the parent's frame to
    * this one's, the default) or "single" (this scene's frame alone, animated); `gap` is the timeline gap in
-   * seconds the clip was sized to.
+   * seconds between the two scenes when it was made; `seconds` is the length asked for (single-frame clips).
    */
-  videoMeta?: { prompt: string; from: string; mode?: ClipMode; gap?: number };
+  videoMeta?: { prompt: string; from: string; mode?: ClipMode; gap?: number; seconds?: number };
 };
 
 export type ClipMode = "flf2v" | "single";
+
+/** The lengths offered for a single-frame clip, in seconds. */
+export const SINGLE_CLIP_OPTIONS = [3, 5, 7] as const;
+export type SingleSeconds = (typeof SINGLE_CLIP_OPTIONS)[number];
 
 /** Scene data by node id. A node with no entry is a blank white-box scene. */
 export type SceneMap = Record<string, SceneData>;
@@ -112,16 +118,27 @@ export const clipSeconds = (gap: number, apiModels: boolean): number => {
   return Math.min(l.max, Math.max(l.min, Math.round(gap)));
 };
 
-/** Length of a single-frame clip: the gap to the parent, or the model's standard length for the first scene. */
-export const singleClipSeconds = (tree: StoryTree, id: string, apiModels: boolean): number =>
-  tree[id]?.parentId ? clipSeconds(gapSeconds(tree, id), apiModels) : limitsFor(apiModels).standard;
+/** The single-frame lengths the video model can make (the API model has no 3 s clip). */
+export const singleOptions = (apiModels: boolean): SingleSeconds[] =>
+  SINGLE_CLIP_OPTIONS.filter((n) => n >= limitsFor(apiModels).min && n <= limitsFor(apiModels).max);
+
+/** Length of a single-frame clip: the one picked for the scene, or the model's standard length when none (or one it can't make) is picked. */
+export const singleClipSeconds = (s: SceneData, apiModels: boolean): number =>
+  s.singleSeconds && singleOptions(apiModels).includes(s.singleSeconds) ? s.singleSeconds : limitsFor(apiModels).standard;
+
+/** Length of the clip a scene holds, as it was made. Single-frame clips from before lengths could be picked followed the timeline gap. */
+function madeSeconds(tree: StoryTree, s: SceneData, id: string, apiModels: boolean): number {
+  const fromGap = clipSeconds(gapSeconds(tree, id), apiModels);
+  if (s.videoMeta?.mode !== "single") return fromGap;
+  return s.videoMeta.seconds ?? (tree[id]?.parentId ? fromGap : limitsFor(apiModels).standard);
+}
 
 /** Total running time of the clips along a route, in seconds, as they will be made. */
 export const routeSeconds = (tree: StoryTree, map: SceneMap, nodes: StoryNode[], apiModels: boolean): number =>
   nodes.reduce((sum, n) => {
     const s = map[n.id];
     if (!s?.video) return sum;
-    return sum + (s.videoMeta?.mode === "single" ? singleClipSeconds(tree, n.id, apiModels) : clipSeconds(gapSeconds(tree, n.id), apiModels));
+    return sum + madeSeconds(tree, s, n.id, apiModels);
   }, 0);
 
 export const blankScene = (mode: SceneMode = "whitebox"): SceneData => ({ mode, name: "", imagePrompt: "", references: [] });
@@ -244,7 +261,8 @@ export function videoStale(tree: StoryTree, map: SceneMap, id: string): boolean 
   const s = map[id];
   if (!s?.video || !s.videoMeta) return false;
   const m = s.videoMeta;
-  const gapMoved = m.gap !== undefined && !!tree[id]?.parentId && m.gap !== Math.round(gapSeconds(tree, id));
+  // Only a two-frame clip is sized to the timeline gap; a single-frame clip has the length that was picked.
+  const gapMoved = m.mode !== "single" && m.gap !== undefined && !!tree[id]?.parentId && m.gap !== Math.round(gapSeconds(tree, id));
   return gapMoved || m.from !== (m.mode === "single" ? singleKey(map, id) : transitionKey(tree, map, id));
 }
 

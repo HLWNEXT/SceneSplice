@@ -19,10 +19,10 @@ The **Walkthrough** tab (`components/walkthrough/`) is the storyline idea applie
    - **Generated**: made from the scene beside it, see *Next scene / Prior scene* below.
 2. **Animation prompt** (the node's text): say how the still should move. Give the camera motion, what to animate, and how ("slow dolly toward the window, the sheer curtain stirs, dust drifts through the sunbeam"). Gemini turns it into the video prompt and is told to follow it; empty means the model chooses. The image prompt (what to render) and the animation prompt (how it moves) are separate boxes on the card.
 3. **Make video** on any scene that has a parent: a first-frame / last-frame clip from the parent's frame to this one's, **as long as the timeline gap** between them (kept within what the model can make: 1 to 20 s on LTX, 4 to 15 s on Seedance).
-4. **Animate this frame** on any scene that has a frame: a single-frame video that starts on that frame and animates it, guided by the animation prompt. Its length is the gap to the parent (the model's standard 3 s / 5 s for the first scene). It fills the same clip slot as Make video, so the latest one made is the one the film uses.
+4. **Animate this frame** on any scene that has a frame: a single-frame video that starts on that frame and animates it, guided by the animation prompt. Its length is picked on the card: **3, 5 or 7 s** (default 3 s; with **Use API models** on, 3 s is unavailable and the default is 5 s). It does not follow the timeline gap. It fills the same clip slot as Make video, so the latest one made is the one the film uses.
 5. **Combine all videos** joins the clips of the **route**: from the first scene down to the selected scene, then on along the first branch to the end. Select a different scene to switch routes. The route is listed under the film.
 
-A clip is flagged *out of date* when either of its frames is regenerated or replaced, the scene is re-linked under a different parent, or the timeline gap it was sized to changes (`videoStale`, from `transitionKey`, `singleKey` and the stored `gap`). A single-frame clip only depends on its own frame and gap. The optional **Design intent** text at the top is added to every image and video prompt.
+A clip is flagged *out of date* when either of its frames is regenerated or replaced, the scene is re-linked under a different parent, or the timeline gap a two-frame clip was sized to changes (`videoStale`, from `transitionKey`, `singleKey` and the stored `gap`). A single-frame clip only depends on its own frame. The optional **Design intent** text at the top is added to every image and video prompt.
 
 ## Next scene / Prior scene
 
@@ -71,7 +71,7 @@ Uploaded images go to ComfyUI as soon as they are picked, and every later stage 
 - Not click-tested in a browser yet; the logic and workflow builders are unit-tested, the components are only type-checked.
 - Nothing is saved automatically: reloading loses the scenes (the files stay on the ComfyUI server). Use Export JSON to keep one.
 - Making a clip from a lone scene needs **Animate this frame**; Make video always joins two frames.
-- A single-frame clip of the first scene adds its own length (3 s / 5 s) on top of the timeline, so the film can run slightly past 5:00.
+- Single-frame clips have their own picked length rather than the timeline gap, so the film can run longer or shorter than the timeline, including slightly past 5:00.
 - A prior scene (and the "use the scene after it" option of a next scene) uses the *first* child; with branches, that is the upper branch.
 - One ComfyUI job at a time.
 - The Nano Banana Pro render path has not been run against a live server; the reference-image batch follows the `images.imageN` pattern already in `workflows/api_nano_banana_pro.json`.

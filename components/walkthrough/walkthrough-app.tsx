@@ -65,6 +65,7 @@ import {
   specOf,
   singleBlocker,
   singleClipSeconds,
+  singleOptions,
   singleKey,
   transitionKey,
   uploadedFile,
@@ -295,7 +296,7 @@ export function WalkthroughApp() {
     const first = single ? null : finalFrame(sceneOf(scenes, node.parentId!))!;
     const motion = promptOf(node);
     const gap = Math.round(gapSeconds(tree, id));
-    const seconds = single ? singleClipSeconds(tree, id, apiModels) : clipSeconds(gap, apiModels);
+    const seconds = single ? singleClipSeconds(sceneOf(scenes, id), apiModels) : clipSeconds(gap, apiModels);
     const slice = (a: number, b: number, onProgress: (e: ProgressEvent) => void) => (e: ProgressEvent) =>
       onProgress({ percent: a + (e.percent / 100) * (b - a), message: e.message });
 
@@ -336,7 +337,7 @@ export function WalkthroughApp() {
       return { video, prompt, refineError };
     });
     if (!made) return;
-    patchScene(id, { video: made.video, videoMeta: { prompt: made.prompt, from, mode, gap } });
+    patchScene(id, { video: made.video, videoMeta: { prompt: made.prompt, from, mode, gap, ...(single ? { seconds } : {}) } });
     if (made.refineError) setError(`Video made with a basic prompt — the prompt-writing step failed: ${made.refineError}`);
   }
 
@@ -633,7 +634,9 @@ export function WalkthroughApp() {
             prompt={promptDraft(sel)}
             clipSeconds={sel.parentId ? clipSeconds(gapSeconds(tree, sel.id), apiModels) : null}
             gapSeconds={gapSeconds(tree, sel.id)}
-            singleSeconds={singleClipSeconds(tree, sel.id, apiModels)}
+            singleSeconds={singleClipSeconds(selScene, apiModels)}
+            singleOptions={singleOptions(apiModels)}
+            onSingleSeconds={(n) => patchScene(sel.id, { singleSeconds: n })}
             singleBlocker={singleBlocker(scenes, sel.id)}
             blocker={selScene.mode === "rendered" ? null : sceneBlocker(tree, scenes, sel.id)}
             videoBlocker={sel.parentId ? videoBlocker(tree, scenes, sel.id) : undefined}

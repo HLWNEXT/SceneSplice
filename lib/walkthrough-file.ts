@@ -3,7 +3,7 @@
 // them, so it stays small. Pure logic only, so it runs under node --test.
 
 import type { StoryNode, StoryTree } from "./storyline.ts";
-import { DIRECTIONS, MAX_FILM_SECONDS, MAX_REFERENCES, MAX_SCENES, generatedKey, type ClipMode, type ComfyFile, type Direction, type GeneratedSpec, type SceneData, type SceneMap, type SceneMode, type Side, type Upload } from "./walkthrough.ts";
+import { DIRECTIONS, MAX_FILM_SECONDS, MAX_REFERENCES, MAX_SCENES, SINGLE_CLIP_OPTIONS, generatedKey, type ClipMode, type ComfyFile, type Direction, type GeneratedSpec, type SceneData, type SceneMap, type SceneMode, type Side, type SingleSeconds, type Upload } from "./walkthrough.ts";
 
 export const WALKTHROUGH_FILE_APP = "whatifstreet-walkthrough";
 export const WALKTHROUGH_FILE_VERSION = 1;
@@ -68,11 +68,13 @@ function scene(id: string, v: unknown): SceneData {
     s.render = { file: comfyFile(v.render.file, `Scene "${id}"'s render`), prompt: isStr(v.render.prompt) ? v.render.prompt : "", generatedAt: isNum(v.render.generatedAt) ? v.render.generatedAt : 0 };
     if (isStr(v.render.from)) s.render.from = v.render.from;
   }
+  if (SINGLE_CLIP_OPTIONS.includes(v.singleSeconds as SingleSeconds)) s.singleSeconds = v.singleSeconds as SingleSeconds;
   if (v.video) s.video = comfyFile(v.video, `Scene "${id}"'s video`);
   if (isObj(v.videoMeta) && isStr(v.videoMeta.prompt) && isStr(v.videoMeta.from)) {
     s.videoMeta = { prompt: v.videoMeta.prompt, from: v.videoMeta.from };
     if (CLIP_MODES.includes(v.videoMeta.mode as ClipMode)) s.videoMeta.mode = v.videoMeta.mode as ClipMode;
     if (isNum(v.videoMeta.gap)) s.videoMeta.gap = v.videoMeta.gap;
+    if (isNum(v.videoMeta.seconds)) s.videoMeta.seconds = v.videoMeta.seconds;
   }
   return s;
 }

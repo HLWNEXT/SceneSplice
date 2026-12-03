@@ -34,6 +34,7 @@ import {
   setMode,
   singleBlocker,
   singleClipSeconds,
+  singleOptions,
   singleKey,
   transitionKey,
   uploadedFile,
@@ -405,9 +406,16 @@ test("a clip is as long as the gap between its scenes, kept within what the mode
   assert.equal(clipSeconds(90, false), CLIP_LIMITS.local.max);
   assert.equal(clipSeconds(2, true), CLIP_LIMITS.api.min);
   assert.equal(clipSeconds(90, true), CLIP_LIMITS.api.max);
-  assert.equal(singleClipSeconds(tree, first.id, false), 12, "a later scene's single clip fills its gap");
-  assert.equal(singleClipSeconds(tree, "start", false), CLIP_LIMITS.local.standard);
-  assert.equal(singleClipSeconds(tree, "start", true), CLIP_LIMITS.api.standard);
+  assert.deepEqual(singleOptions(false), [3, 5, 7]);
+  assert.deepEqual(singleOptions(true), [5, 7], "the API model has no 3 s clip");
+  assert.equal(singleClipSeconds(blankScene(), false), CLIP_LIMITS.local.standard);
+  assert.equal(singleClipSeconds(blankScene(), true), CLIP_LIMITS.api.standard);
+  assert.equal(singleClipSeconds({ ...blankScene(), singleSeconds: 7 }, false), 7);
+  assert.equal(singleClipSeconds({ ...blankScene(), singleSeconds: 7 }, true), 7);
+  assert.equal(singleClipSeconds({ ...blankScene(), singleSeconds: 3 }, true), CLIP_LIMITS.api.standard);
+  const picked: SceneMap = { [first.id]: { ...rendered("b.png"), video: f("s.mp4", "output"), videoMeta: { prompt: "p", from: "single:input//b.png", mode: "single", gap: 12, seconds: 7 } } };
+  assert.equal(routeSeconds(tree, picked, route(tree, null), false), 7);
+  assert.equal(videoStale({ ...tree, [first.id]: { ...tree[first.id], year: 20 } }, picked, first.id), false, "a single clip does not depend on the gap");
 
   const map: SceneMap = {
     start: { ...blankScene(), video: f("0.mp4", "output"), videoMeta: { prompt: "p", from: "x", mode: "single" } },
@@ -430,7 +438,7 @@ test("a walkthrough file round-trips, and a bad one says why", () => {
   const timed = { ...tree, [b]: { ...tree[b], year: 5, text: "dolly in" }, [c]: { ...tree[c], year: 20 } };
   const scenes: SceneMap = {
     [a]: { ...whitebox("w.png"), imagePrompt: "oak floors", references: [up("r.png")], render: { file: f("o.png", "output"), prompt: "p", generatedAt: 3 } },
-    [b]: { ...rendered("b.png"), video: f("v.mp4", "output"), videoMeta: { prompt: "pp", from: "k", mode: "single", gap: 5 } },
+    [b]: { ...rendered("b.png"), video: f("v.mp4", "output"), singleSeconds: 7, videoMeta: { prompt: "pp", from: "k", mode: "single", gap: 5, seconds: 7 } },
   };
   const text = exportWalkthroughFile({ style: "calm", tree: { ...timed, [b]: { ...timed[b], keyframe: { prompt: "x", image: "/view?x", generatedAt: 1 } } }, scenes, film: f("film.mp4", "output") });
   assert.doesNotMatch(text, /\/view\?x/, "session URLs are not exported");

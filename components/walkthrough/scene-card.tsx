@@ -3,7 +3,7 @@
 import { ArrowLeftToLine, ArrowRightToLine, Clapperboard, ImagePlus, LoaderCircle, Sparkles, Trash2, Video, X } from "lucide-react";
 import { useRef, useState, type ReactNode } from "react";
 import { viewUrl } from "../../lib/comfy";
-import { DIRECTIONS, MAX_REFERENCES, finalFrame, formatClock, specOf, type ComfyFile, type Direction, type GeneratedSpec, type SceneData, type SceneMode, type Side, type Upload } from "../../lib/walkthrough";
+import { DIRECTIONS, MAX_REFERENCES, SINGLE_CLIP_OPTIONS, finalFrame, formatClock, specOf, type ComfyFile, type Direction, type GeneratedSpec, type SceneData, type SceneMode, type Side, type SingleSeconds, type Upload } from "../../lib/walkthrough";
 
 const small =
   "plaque-label chrome inline-flex items-center gap-1.5 rounded-full border-2 border-ink px-3 py-1.5 text-[10px] text-ink disabled:cursor-not-allowed disabled:opacity-45";
@@ -35,6 +35,9 @@ type Props = {
   clipSeconds: number | null;
   /** Length of a single-frame clip of this scene. */
   singleSeconds: number;
+  /** The single-frame lengths the current video model can make. */
+  singleOptions: SingleSeconds[];
+  onSingleSeconds: (seconds: SingleSeconds) => void;
   /** Why a single-frame clip can't be made yet, or null. */
   singleBlocker: string | null;
   /** Why the image can't be generated yet, or null. */
@@ -437,6 +440,23 @@ export function SceneCard(p: Props) {
             ) : (
               <p className="px-4 text-center font-serif text-xs text-stage-dim">No clip yet</p>
             )}
+          </div>
+          <div role="radiogroup" aria-label="Single-frame clip length" className="mt-2 flex flex-wrap items-center gap-2">
+            <span className="plaque-label text-[10px] text-dim">Single-frame length</span>
+            {SINGLE_CLIP_OPTIONS.map((n) => (
+              <button
+                key={n}
+                type="button"
+                role="radio"
+                aria-checked={p.singleSeconds === n}
+                disabled={off || !p.singleOptions.includes(n)}
+                title={p.singleOptions.includes(n) ? undefined : "The API video model can't make a clip this short."}
+                onClick={() => p.onSingleSeconds(n)}
+                className={`plaque-label rounded-full border-2 border-ink px-3 py-1.5 text-[10px] disabled:opacity-45 ${p.singleSeconds === n ? "bg-accent text-on-accent" : "chrome text-ink"}`}
+              >
+                {n} s
+              </button>
+            ))}
           </div>
           <div className="mt-2 flex flex-wrap items-center gap-3">
             {hasClip && (
