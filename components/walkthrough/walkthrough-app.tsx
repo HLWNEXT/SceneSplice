@@ -35,6 +35,7 @@ import {
   MAX_REFERENCES,
   MAX_SCENES,
   SECONDS_AXIS,
+  addGenerated,
   blankScene,
   canGenerate,
   clipSeconds,
@@ -43,7 +44,11 @@ import {
   finalFrame,
   formatClock,
   gapSeconds,
-  inbetweenPrompt,
+  generatedInputs,
+  generatedKey,
+  generatedPrompt,
+  generatedStale,
+  neighbourOf,
   newWalkthrough,
   nextScene,
   promptDraft,
@@ -57,6 +62,7 @@ import {
   sceneLabel,
   sceneOf,
   setMode,
+  specOf,
   singleBlocker,
   singleClipSeconds,
   singleKey,
@@ -66,9 +72,12 @@ import {
   videoStale,
   walkthroughVideoRequest,
   type ClipMode,
+  type Direction,
+  type GeneratedSpec,
   type SceneData,
   type SceneMap,
   type SceneMode,
+  type Side,
   type Upload,
 } from "../../lib/walkthrough";
 import { API_VIDEO_SECONDS } from "../../lib/whatifstreet-workflow";
@@ -80,7 +89,7 @@ import { SceneCard } from "./scene-card";
 const STEPS = [
   ["Add scenes on the canvas", "Each node is a scene. Use + to add the next one, drag to reorder, or drag a link handle to rewire. Branch to try another route."],
   ["Give each scene a view", "Upload a drawing and say whether it is a white-box view (rendered from your prompt and references) or an already-rendered one."],
-  ["Make the walkthrough", "Add in-between scenes where a move is long, make a video between each pair, then combine the route you have selected."],
+  ["Make the walkthrough", "Use Next scene / Prior scene to generate the view before or after a finished one (zoom in, zoom out, turn, move on), make a video between each pair, then combine the route you have selected."],
 ] as const;
 
 const isAbort = (err: unknown) => err instanceof DOMException && err.name === "AbortError";
@@ -154,7 +163,7 @@ export function WalkthroughApp() {
       ...LABELS_BASE,
       node: (n) => {
         const s = sceneOf(scenes, n.id);
-        const kind = s.mode === "whitebox" ? "white-box" : s.mode === "rendered" ? "rendered" : "in-between";
+        const kind = s.mode === "whitebox" ? "white-box" : s.mode === "rendered" ? "rendered" : `${specOf(s).side} scene`;
         return `${sceneLabel(tree, scenes, n.id)} · ${kind}`;
       },
     }),
@@ -209,16 +218,17 @@ export function WalkthroughApp() {
 
   // --- generation ---
   // One render, no job bookkeeping, so a single scene and a batch share it.
-  async function renderScene(id: string, ctrl: AbortController, onProgress: (e: ProgressEvent) => void) {
-    const node = tree[id];
-    const scene = sceneOf(scenes, id);
+  // `t` and `m` default to the current state; a scene created a moment ago passes its own, as state has not updated yet.
+  async function renderScene(id: string, ctrl: AbortController, onProgress: (e: ProgressEvent) => void, t: StoryTree = tree, m: SceneMap = scenes) {
+    const scene = sceneOf(m, id);
     let imageNames: string[];
     let prompt: string;
-    if (scene.mode === "inbetween") {
-      const before = finalFrame(sceneOf(scenes, node.parentId!))!;
-      const after = finalFrame(sceneOf(scenes, nextScene(tree, id)!.id))!;
-      imageNames = [outputFileName(before), outputFileName(after)];
-      prompt = inbetweenPrompt({ style, prompt: scene.imagePrompt });
+    let from: string | undefined;
+    if (scene.mode === "generated") {
+      const inputs = generatedInputs(t, m, id)!;
+      imageNames = [inputs.source, ...(inputs.neighbour ? [inputs.neighbour] : []), ...scene.references.map((r) => r.file)].map(outputFileName);
+      prompt = generatedPrompt({ style, prompt: scene.imagePrompt, spec: specOf(scene), referenceCount: scene.references.length });
+      from = generatedKey(t, m, id) ?? undefined;
     } else {
       imageNames = [outputFileName(scene.drawing!.file), ...scene.references.map((r) => outputFileName(r.file))];
       prompt = renderPrompt({ style, prompt: scene.imagePrompt, referenceCount: scene.references.length });
@@ -226,16 +236,31 @@ export function WalkthroughApp() {
     const clientId = crypto.randomUUID();
     const { promptId } = await queueWalkthroughImageStage({ imageNames, prompt, seed: seed32() }, clientId);
     promptIdRef.current = promptId;
-    return { file: await trackApiImageStage(promptId, clientId, onProgress, ctrl.signal), prompt };
+    return { file: await trackApiImageStage(promptId, clientId, onProgress, ctrl.signal), prompt, from };
   }
 
-  async function generateImage(id: string) {
-    if (!tree[id] || !canGenerate(tree, scenes, id)) return;
-    const made = await runJob({ kind: "image", id }, (ctrl, onProgress) => renderScene(id, ctrl, onProgress));
+  async function generateImage(id: string, t: StoryTree = tree, m: SceneMap = scenes) {
+    if (!t[id] || !canGenerate(t, m, id)) return;
+    const made = await runJob({ kind: "image", id }, (ctrl, onProgress) => renderScene(id, ctrl, onProgress, t, m));
     if (made) patchScene(id, { render: { ...made, generatedAt: Date.now() } });
   }
 
-  // White-box scenes that are ready to render (in-between scenes depend on neighbouring frames, so they stay one at a time).
+  // Next / prior scene: splice a generated scene into the chain beside `id`, select it and render it straight away.
+  function createGenerated(id: string, side: Side, opts: { direction: Direction; prompt: string; useNeighbour: boolean }) {
+    const made = addGenerated(tree, scenes, id, side, opts);
+    if (!made.ok) {
+      setError(made.error);
+      return;
+    }
+    setTree(made.tree);
+    setScenes(made.scenes);
+    setSelectedId(made.id);
+    setEditingId(null);
+    setError(null);
+    void generateImage(made.id, made.tree, made.scenes);
+  }
+
+  // White-box scenes that are ready to render (generated scenes depend on the frame beside them, so they stay one at a time).
   const batchIds = Object.keys(tree).filter((id) => sceneOf(scenes, id).mode === "whitebox" && canGenerate(tree, scenes, id));
 
   // Render every ready white-box scene in turn, each with its own drawing and the prompt and references it holds.
@@ -362,7 +387,7 @@ export function WalkthroughApp() {
       if (made.tree[made.id].year <= nextTree[parentId].year) break; // the parent is already at the end of the timeline
       const parentScene = sceneOf(nextScenes, parentId);
       nextTree = made.tree;
-      if (parentScene.mode !== "inbetween") {
+      if (parentScene.mode !== "generated") {
         nextScenes[made.id] = { ...blankScene(parentScene.mode), imagePrompt: parentScene.imagePrompt, drawing: parentScene.drawing, references: [...parentScene.references] };
       }
       parentId = last = made.id;
@@ -450,6 +475,8 @@ export function WalkthroughApp() {
 
   const sel = selectedId ? tree[selectedId] : undefined;
   const selScene = sel ? sceneOf(scenes, sel.id) : null;
+  const patchGenerated = (id: string, p: Partial<GeneratedSpec>) =>
+    setScenes((m) => ({ ...m, [id]: { ...sceneOf(m, id), generated: { ...specOf(sceneOf(m, id)), ...p } } }));
   const changeMode = (id: string, mode: SceneMode) => setScenes((m) => ({ ...m, [id]: setMode(sceneOf(m, id), mode) }));
 
   return (
@@ -611,12 +638,20 @@ export function WalkthroughApp() {
             blocker={selScene.mode === "rendered" ? null : sceneBlocker(tree, scenes, sel.id)}
             videoBlocker={sel.parentId ? videoBlocker(tree, scenes, sel.id) : undefined}
             videoStale={videoStale(tree, scenes, sel.id)}
+            imageStale={generatedStale(tree, scenes, sel.id)}
+            sourceFrame={selScene.mode === "generated" ? (generatedInputs(tree, scenes, sel.id)?.source ?? null) : null}
+            neighbourReady={selScene.mode === "generated" && !!finalFrame(sceneOf(scenes, neighbourOf(tree, sel.id, specOf(selScene).side)?.id ?? ""))}
+            extendBlocker={finalFrame(selScene) ? null : "Finish this scene's image first."}
+            neighbourAfter={!!finalFrame(sceneOf(scenes, nextScene(tree, sel.id)?.id ?? ""))}
+            neighbourBefore={!!finalFrame(sceneOf(scenes, sel.parentId ?? ""))}
             busy={busy}
             working={job?.id === sel.id && (job.kind === "image" || job.kind === "video" || job.kind === "single") ? job.kind : null}
             onName={(name) => patchScene(sel.id, { name })}
             onPrompt={(text) => setText(sel.id, text)}
             onImagePrompt={(text) => patchScene(sel.id, { imagePrompt: text })}
             onMode={(m) => changeMode(sel.id, m)}
+            onGenerated={(patch) => patchGenerated(sel.id, patch)}
+            onExtend={(side, opts) => createGenerated(sel.id, side, opts)}
             onDrawing={(f) => void setDrawing(sel.id, f)}
             onReference={(f) => void addReferences(sel.id, f)}
             onRemoveReference={(n) => patchScene(sel.id, { references: selScene.references.filter((_, k) => k !== n) })}

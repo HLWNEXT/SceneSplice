@@ -236,11 +236,13 @@ export function insertOnEdge(
   childId: string,
   ppy = DEFAULT_PX_PER_YEAR,
   axis: TimeAxis = YEAR_AXIS,
+  /** Place the new beat exactly here instead of at the snapped midpoint. */
+  atYear?: number,
 ): { tree: StoryTree; id: string } | null {
   const child = tree[childId];
   const parent = child?.parentId ? tree[child.parentId] : undefined;
   if (!child || !parent || parent.origin) return null;
-  const year = Math.min(child.year, Math.max(parent.year, roundYear((parent.year + child.year) / 2, ppy, axis)));
+  const year = atYear ?? Math.min(child.year, Math.max(parent.year, roundYear((parent.year + child.year) / 2, ppy, axis)));
   let y = (parent.y + child.y) / 2;
   while (overlaps(tree, year, y, ppy)) y += ROW_H;
   const id = newId();

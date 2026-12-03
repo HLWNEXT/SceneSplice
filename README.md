@@ -43,7 +43,7 @@ Upload several interior drawings, one per scene, and turn them into one camera w
 
 - Scenes live on the same **storyline canvas** as WhatIfStreet: add, drag, link, insert and branch them, and see every frame in the strip below.
 - Each scene is a **white-box view** (rendered from your prompt and reference images with Nano Banana Pro) or an already **rendered view** (used as is).
-- **In-between** scenes are generated from the scenes on either side of them.
+- **Next scene / Prior scene** generates the view after or before a finished scene (forward, zoom in, zoom out, turn left or right, or your own prompt), spliced into the chain and kept identical to its source.
 - A first-frame / last-frame video joins each pair of scenes, and the clips along the selected route combine into one film. See [docs/walkthrough.md](docs/walkthrough.md).
 
 ```mermaid

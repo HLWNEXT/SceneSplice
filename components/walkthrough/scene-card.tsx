@@ -1,9 +1,9 @@
 "use client";
 
-import { Clapperboard, ImagePlus, LoaderCircle, Sparkles, Trash2, Video, X } from "lucide-react";
+import { ArrowLeftToLine, ArrowRightToLine, Clapperboard, ImagePlus, LoaderCircle, Sparkles, Trash2, Video, X } from "lucide-react";
 import { useRef, useState, type ReactNode } from "react";
 import { viewUrl } from "../../lib/comfy";
-import { MAX_REFERENCES, finalFrame, formatClock, type SceneData, type SceneMode, type Upload } from "../../lib/walkthrough";
+import { DIRECTIONS, MAX_REFERENCES, finalFrame, formatClock, specOf, type ComfyFile, type Direction, type GeneratedSpec, type SceneData, type SceneMode, type Side, type Upload } from "../../lib/walkthrough";
 
 const small =
   "plaque-label chrome inline-flex items-center gap-1.5 rounded-full border-2 border-ink px-3 py-1.5 text-[10px] text-ink disabled:cursor-not-allowed disabled:opacity-45";
@@ -14,7 +14,12 @@ const field = "w-full rounded-xl border-2 border-ink bg-field px-3 py-2 text-sm 
 const MODES: { id: SceneMode; label: string; hint: string }[] = [
   { id: "whitebox", label: "White-box view", hint: "A clay or massing view. We render it from your prompt and references." },
   { id: "rendered", label: "Rendered view", hint: "Already finished. Goes straight to video." },
-  { id: "inbetween", label: "In-between", hint: "Generated from the scene before it and the scene after it, to give a long camera move an extra step." },
+  { id: "generated", label: "Generated", hint: "Made from the scene before it (a next scene) or after it (a prior scene), keeping the space identical while the camera moves." },
+];
+
+const SIDES: { id: Side; label: string }[] = [
+  { id: "next", label: "Next scene" },
+  { id: "prior", label: "Prior scene" },
 ];
 
 type Props = {
@@ -37,6 +42,15 @@ type Props = {
   /** Why the clip into this scene can't be made yet, or null. Undefined when there is no clip (first scene). */
   videoBlocker?: string | null;
   videoStale: boolean;
+  /** A generated frame whose source (or neighbour) scene has changed since it was made. */
+  imageStale: boolean;
+  /** The finished frame this generated scene is made from, and whether its other-side neighbour has one too. */
+  sourceFrame: ComfyFile | null;
+  neighbourReady: boolean;
+  /** Why a next/prior scene can not be made from this one yet (null when it can), and whether a scene with a frame sits after / before it. */
+  extendBlocker: string | null;
+  neighbourAfter: boolean;
+  neighbourBefore: boolean;
   busy: boolean;
   /** This scene's own job is running. */
   working: "image" | "video" | "single" | null;
@@ -44,6 +58,9 @@ type Props = {
   onPrompt: (text: string) => void;
   onImagePrompt: (text: string) => void;
   onMode: (mode: SceneMode) => void;
+  onGenerated: (patch: Partial<GeneratedSpec>) => void;
+  /** Adds a next or prior scene beside this one and starts generating it. */
+  onExtend: (side: Side, opts: { direction: Direction; prompt: string; useNeighbour: boolean }) => void;
   onDrawing: (file: File) => void;
   onReference: (files: File[]) => void;
   onRemoveReference: (i: number) => void;
@@ -136,9 +153,109 @@ function Frame({ src, empty, alt }: { src: string | null; empty: string; alt: st
   );
 }
 
+function DirectionPicker({ value, disabled, onChange }: { value: Direction; disabled: boolean; onChange: (d: Direction) => void }) {
+  return (
+    <div role="radiogroup" aria-label="Camera move" className="flex flex-wrap gap-2">
+      {DIRECTIONS.map((d) => (
+        <button
+          key={d.id}
+          type="button"
+          role="radio"
+          aria-checked={value === d.id}
+          disabled={disabled}
+          onClick={() => onChange(d.id)}
+          className={`plaque-label rounded-full border-2 border-ink px-3 py-1.5 text-[10px] disabled:opacity-45 ${value === d.id ? "bg-accent text-on-accent" : "chrome text-ink"}`}
+        >
+          {d.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/** Off by default; hidden when the scene on the other side has no finished frame to steer towards. */
+function NeighbourToggle({ checked, available, side, disabled, onChange }: { checked: boolean; available: boolean; side: Side; disabled: boolean; onChange: (on: boolean) => void }) {
+  if (!available) return null;
+  return (
+    <label className="flex items-start gap-2 text-xs leading-relaxed text-dim">
+      <input type="checkbox" checked={checked} disabled={disabled} onChange={(e) => onChange(e.target.checked)} className="mt-0.5" />
+      <span>Also use the scene {side === "next" ? "after" : "before"} it: the new view bridges the two in one camera move.</span>
+    </label>
+  );
+}
+
+/** The "Prior scene" / "Next scene" buttons and the small form behind them. */
+function ExtendPanel(p: {
+  off: boolean;
+  blocker: string | null;
+  neighbourAfter: boolean;
+  neighbourBefore: boolean;
+  onExtend: (side: Side, opts: { direction: Direction; prompt: string; useNeighbour: boolean }) => void;
+}) {
+  const [side, setSide] = useState<Side | null>(null);
+  const [direction, setDirection] = useState<Direction>("forward");
+  const [prompt, setPrompt] = useState("");
+  const [useNeighbour, setUseNeighbour] = useState(false);
+  // A next scene is steered towards the scene after it; a prior scene towards the one before it.
+  const available = side === "next" ? p.neighbourAfter : side === "prior" ? p.neighbourBefore : false;
+
+  return (
+    <div className="mb-4 mt-3">
+      <div className="flex flex-wrap items-center gap-2">
+        {SIDES.map((o) => (
+          <button
+            key={o.id}
+            type="button"
+            disabled={p.off || !!p.blocker}
+            title={p.blocker ?? `Generate the scene ${o.id === "next" ? "after" : "before"} this one`}
+            aria-expanded={side === o.id}
+            onClick={() => setSide(side === o.id ? null : o.id)}
+            className={`${small} ${side === o.id ? "!bg-accent !text-on-accent" : ""}`}
+          >
+            {o.id === "prior" ? <ArrowLeftToLine size={12} /> : null}
+            {o.label}
+            {o.id === "next" ? <ArrowRightToLine size={12} /> : null}
+          </button>
+        ))}
+        {p.blocker && <span className="text-xs text-dim">{p.blocker}</span>}
+      </div>
+      {side && (
+        <div className="mt-3 space-y-3 rounded-xl border-2 border-ink bg-field p-4">
+          <p className="plaque-label text-[10px] text-dim">{side === "next" ? "Next scene: what the camera does after this view" : "Prior scene: what the camera did before this view"}</p>
+          <DirectionPicker value={direction} disabled={p.off} onChange={setDirection} />
+          <textarea
+            value={prompt}
+            onChange={(e) => setPrompt(e.target.value)}
+            rows={2}
+            disabled={p.off}
+            aria-label="Prompt for the new scene"
+            placeholder={direction === "zoom-in" ? "Say what to zoom in on: the fireplace and the brass lamp beside it." : "Optional: anything specific about this view."}
+            className={field}
+          />
+          <NeighbourToggle checked={useNeighbour && available} available={available} side={side} disabled={p.off} onChange={setUseNeighbour} />
+          <button
+            type="button"
+            disabled={p.off}
+            onClick={() => {
+              p.onExtend(side, { direction, prompt, useNeighbour: useNeighbour && available });
+              setSide(null);
+              setPrompt("");
+              setUseNeighbour(false);
+            }}
+            className={primary}
+          >
+            <Sparkles size={13} /> Create {side} scene and generate
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function SceneCard(p: Props) {
   const s = p.scene;
-  const inbetween = s.mode === "inbetween";
+  const generated = s.mode === "generated";
+  const spec = specOf(s);
   const frame = finalFrame(s);
   const off = p.busy;
   const hasClip = p.videoBlocker !== undefined;
@@ -179,18 +296,27 @@ export function SceneCard(p: Props) {
           </button>
         ))}
       </div>
-      <p className="mb-4 mt-2 text-xs leading-relaxed text-dim">{MODES.find((m) => m.id === s.mode)?.hint}</p>
+      <p className="mt-2 text-xs leading-relaxed text-dim">{MODES.find((m) => m.id === s.mode)?.hint}</p>
+
+      <ExtendPanel
+        key={p.label}
+        off={off}
+        blocker={p.extendBlocker}
+        neighbourAfter={p.neighbourAfter}
+        neighbourBefore={p.neighbourBefore}
+        onExtend={p.onExtend}
+      />
 
       {/* The two viewers share a row: same label height, same frame size, same action row height */}
       <div className="grid gap-x-5 gap-y-2 md:grid-cols-2">
-        <p className="plaque-label text-[10px] text-dim">{inbetween ? "Neighbouring scenes" : "Your drawing"}</p>
+        <p className="plaque-label text-[10px] text-dim">{generated ? `Made from the scene ${spec.side === "next" ? "before" : "after"} it` : "Your drawing"}</p>
         <p className="plaque-label text-[10px] text-dim">{s.mode === "rendered" ? "Frame (your render)" : "Generated frame"}</p>
 
-        <DropZone disabled={off || inbetween} onFiles={(f) => p.onDrawing(f[0])}>
+        <DropZone disabled={off || generated} onFiles={(f) => p.onDrawing(f[0])}>
           <Frame
-            src={!inbetween && s.drawing ? viewUrl(s.drawing.file) : null}
-            empty={inbetween ? "Made from the scenes on either side of this one" : s.drawing ? "" : "Drop a drawing here, or use Upload drawing"}
-            alt={s.drawing?.label ?? "Drawing"}
+            src={generated ? (p.sourceFrame ? viewUrl(p.sourceFrame) : null) : s.drawing ? viewUrl(s.drawing.file) : null}
+            empty={generated ? `No finished scene ${spec.side === "next" ? "before" : "after"} this one yet` : s.drawing ? "" : "Drop a drawing here, or use Upload drawing"}
+            alt={generated ? "Source scene" : (s.drawing?.label ?? "Drawing")}
           />
         </DropZone>
         <Frame
@@ -200,7 +326,7 @@ export function SceneCard(p: Props) {
         />
 
         <div className="flex min-h-9 items-center justify-between gap-2">
-          {!inbetween && (
+          {!generated && (
             <>
               <span className="truncate font-serif text-xs text-dim">{s.drawing?.label ?? ""}</span>
               <Picker label={s.drawing ? "Replace drawing" : "Upload drawing"} disabled={off} onFiles={(f) => p.onDrawing(f[0])} />
@@ -215,6 +341,7 @@ export function SceneCard(p: Props) {
                 {p.working === "image" ? "Generating…" : s.render ? "Generate again" : "Generate image"}
               </button>
               {p.blocker && <span className="text-xs text-dim">{p.blocker}</span>}
+              {!p.blocker && p.imageStale && <span className="text-xs text-oxide">Out of date: the scene it was made from changed. Generate again.</span>}
             </>
           ) : (
             <span className="text-xs text-dim">Used as is — no generation needed.</span>
@@ -224,7 +351,35 @@ export function SceneCard(p: Props) {
 
       <div className="mt-5 grid gap-5 md:grid-cols-2">
         <div className="space-y-3">
-          {s.mode === "whitebox" && (
+          {generated && (
+            <div className="space-y-3">
+              <div role="radiogroup" aria-label="Which side of the source" className="flex flex-wrap gap-2">
+                {SIDES.map((o) => (
+                  <button
+                    key={o.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={spec.side === o.id}
+                    disabled={off}
+                    onClick={() => p.onGenerated({ side: o.id })}
+                    className={`plaque-label rounded-full border-2 border-ink px-3 py-1.5 text-[10px] disabled:opacity-45 ${spec.side === o.id ? "bg-accent text-on-accent" : "chrome text-ink"}`}
+                  >
+                    {o.label}
+                  </button>
+                ))}
+              </div>
+              <DirectionPicker value={spec.direction} disabled={off} onChange={(direction) => p.onGenerated({ direction })} />
+              <NeighbourToggle
+                checked={spec.useNeighbour}
+                available={p.neighbourReady}
+                side={spec.side}
+                disabled={off}
+                onChange={(useNeighbour) => p.onGenerated({ useNeighbour })}
+              />
+            </div>
+          )}
+
+          {(s.mode === "whitebox" || generated) && (
             <DropZone multiple disabled={off || s.references.length >= MAX_REFERENCES} onFiles={p.onReference}>
               <p className="plaque-label mb-1.5 text-[10px] text-dim">Reference images ({s.references.length}/{MAX_REFERENCES}) · drop images here</p>
               <div className="flex flex-wrap items-center gap-2">
@@ -239,7 +394,7 @@ export function SceneCard(p: Props) {
           {s.mode !== "rendered" && (
             <label className="block">
               <span className="plaque-label mb-1.5 block text-[10px] text-dim">
-                {s.mode === "whitebox" ? "Image prompt: what to render" : "What this frame shows (optional)"}
+                {s.mode === "whitebox" ? "Image prompt: what to render" : "Prompt (optional): what this view shows, or how the camera moves"}
               </span>
               <textarea
                 value={s.imagePrompt}
@@ -249,7 +404,7 @@ export function SceneCard(p: Props) {
                 placeholder={
                   s.mode === "whitebox"
                     ? "Warm oak floor, lime-plaster walls, deep green velvet sofa, late-afternoon light through the east window…"
-                    : "The stair landing, seen from halfway up."
+                    : "Zoom in on the fireplace and the brass lamp beside it."
                 }
                 className={field}
               />

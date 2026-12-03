@@ -3,29 +3,50 @@
 // the canvas orders it, and links say which scene leads into which, so a walkthrough can branch into
 // alternative routes. Everything the canvas doesn't know about (drawing, references, render, clip) lives in
 // a separate map keyed by node id. Consecutive scenes on a route are joined by a first-frame / last-frame
-// video, and an "in-between" scene is generated from its neighbours. Pure logic only, so it runs under node --test.
+// video, and a "generated" scene (a next or prior scene) is made from the scene beside it. Pure logic only, so it runs under node --test.
 
-import { childrenOf, pathToRoot, type StoryNode, type StoryTree, type TimeAxis, NEW_BEAT_TEXT } from "./storyline.ts";
+import { addChild, childrenOf, insertOnEdge, newId, pathToRoot, type StoryNode, type StoryTree, type TimeAxis, NEW_BEAT_TEXT } from "./storyline.ts";
 
 export type ComfyFile = { filename: string; subfolder: string; type: string };
 
 /** An image the user uploaded to ComfyUI; `file` is the input-folder reference. */
 export type Upload = { file: ComfyFile; label: string };
 
-/** whitebox: render from a drawing. rendered: use the drawing as the frame. inbetween: generated from its two neighbours. */
-export type SceneMode = "whitebox" | "rendered" | "inbetween";
+/** whitebox: render from a drawing. rendered: use the drawing as the frame. generated: made from the scene before or after it. */
+export type SceneMode = "whitebox" | "rendered" | "generated";
+
+/** Which side of its source a generated scene sits on: "next" comes after the source (its parent), "prior" before it (its first child). */
+export type Side = "next" | "prior";
+
+export type Direction = "forward" | "zoom-in" | "zoom-out" | "turn-left" | "turn-right" | "custom";
+
+/** How a generated scene is made: where it sits, how the camera moves from the source, and whether the scene on its other side is also shown to the model. */
+export type GeneratedSpec = { side: Side; direction: Direction; useNeighbour: boolean };
+
+export const DIRECTIONS: { id: Direction; label: string }[] = [
+  { id: "forward", label: "Forward" },
+  { id: "zoom-in", label: "Zoom in" },
+  { id: "zoom-out", label: "Zoom out" },
+  { id: "turn-left", label: "Turn left" },
+  { id: "turn-right", label: "Turn right" },
+  { id: "custom", label: "Custom" },
+];
+
+export const defaultGenerated = (): GeneratedSpec => ({ side: "next", direction: "forward", useNeighbour: false });
 
 export type SceneData = {
   mode: SceneMode;
   name: string;
-  /** What the still image shows: the white-box render prompt, or what an in-between frame depicts. Not used by rendered scenes. */
+  /** What the still image shows: the white-box render prompt, or the customization prompt of a generated scene. Not used by rendered scenes. */
   imagePrompt: string;
-  /** The uploaded drawing. Not used by in-between scenes. */
+  /** The uploaded drawing. Not used by generated scenes. */
   drawing?: Upload;
-  /** Extra images for a white-box render: materials, mood, furniture. */
+  /** Extra images for a white-box or generated render: materials, mood, furniture. */
   references: Upload[];
-  /** The generated frame (white-box and in-between scenes). */
-  render?: { file: ComfyFile; prompt: string; generatedAt: number };
+  /** How a generated scene is made. Only set when `mode` is "generated". */
+  generated?: GeneratedSpec;
+  /** The generated frame (white-box and generated scenes). `from` is the signature of the source frames a generated scene was made from. */
+  render?: { file: ComfyFile; prompt: string; generatedAt: number; from?: string };
   /** The clip that arrives at this scene from its parent. */
   video?: ComfyFile;
   /**
@@ -138,19 +159,51 @@ const frameOf = (map: SceneMap, id: string | null | undefined) => (id ? finalFra
 
 export const fileKey = (f: ComfyFile) => `${f.type}/${f.subfolder}/${f.filename}`;
 
-/** The scene an in-between frame leads into: its first child on the canvas. */
+/** The scene after this one on its route: its first child on the canvas. */
 export const nextScene = (tree: StoryTree, id: string): StoryNode | undefined => childrenOf(tree, id)[0];
+
+export const specOf = (s: SceneData): GeneratedSpec => s.generated ?? defaultGenerated();
+
+/** The scene a generated scene is made from: its parent for a next scene, its first child for a prior one. */
+export function sourceOf(tree: StoryTree, id: string, side: Side): StoryNode | undefined {
+  const node = tree[id];
+  return side === "next" ? (node?.parentId ? tree[node.parentId] : undefined) : nextScene(tree, id);
+}
+
+/** The scene on the generated scene's other side: the one it can optionally be steered towards. */
+export const neighbourOf = (tree: StoryTree, id: string, side: Side): StoryNode | undefined => sourceOf(tree, id, side === "next" ? "prior" : "next");
+
+/** The frames a generated scene is made from: the source, and the neighbour when the toggle is on and the neighbour has one. Null when the source has none. */
+export function generatedInputs(tree: StoryTree, map: SceneMap, id: string): { source: ComfyFile; neighbour: ComfyFile | null } | null {
+  const spec = specOf(sceneOf(map, id));
+  const source = frameOf(map, sourceOf(tree, id, spec.side)?.id);
+  if (!source) return null;
+  return { source, neighbour: spec.useNeighbour ? frameOf(map, neighbourOf(tree, id, spec.side)?.id) : null };
+}
+
+/** Signature of what a generated frame is made from; changes when the source, the neighbour or the toggle does. Null when the source is not ready. */
+export function generatedKey(tree: StoryTree, map: SceneMap, id: string): string | null {
+  const g = generatedInputs(tree, map, id);
+  return g ? `${fileKey(g.source)}${g.neighbour ? `+${fileKey(g.neighbour)}` : ""}` : null;
+}
+
+/** A generated frame exists but the scenes it was made from have since changed (or been re-linked). */
+export function generatedStale(tree: StoryTree, map: SceneMap, id: string): boolean {
+  const s = map[id];
+  if (!s || s.mode !== "generated" || !s.render?.from) return false;
+  return s.render.from !== generatedKey(tree, map, id);
+}
 
 /** Why a scene's image can't be generated yet (or its drawing is missing); null when it is ready. */
 export function sceneBlocker(tree: StoryTree, map: SceneMap, id: string): string | null {
   const node = tree[id];
   if (!node) return "Scene not found.";
   const s = sceneOf(map, id);
-  if (s.mode === "inbetween") {
-    if (!frameOf(map, node.parentId) || !frameOf(map, nextScene(tree, id)?.id)) {
-      return "An in-between scene needs a finished scene before it and after it (link one in on each side).";
-    }
-    return null;
+  if (s.mode === "generated") {
+    if (generatedInputs(tree, map, id)) return null;
+    return specOf(s).side === "next"
+      ? "A next scene needs a finished scene before it (link one in, or finish its image)."
+      : "A prior scene needs a finished scene after it (link one in, or finish its image).";
   }
   if (!s.drawing) return s.mode === "whitebox" ? "Upload a white-box view first." : "Upload the rendered view first.";
   if (s.mode === "whitebox" && !s.imagePrompt.trim()) return "Describe what to render first.";
@@ -222,7 +275,75 @@ export function pruneScenes(tree: StoryTree, map: SceneMap): SceneMap {
 /** Switching mode keeps the drawing but drops what only made sense for the old mode. */
 export function setMode(s: SceneData, mode: SceneMode): SceneData {
   if (mode === s.mode) return s;
-  return { ...s, mode, render: undefined, references: mode === "whitebox" ? s.references : [] };
+  const { generated: _dropped, ...rest } = s;
+  return { ...rest, mode, render: undefined, references: mode === "rendered" ? [] : s.references, ...(mode === "generated" ? { generated: defaultGenerated() } : {}) };
+}
+
+/** Seconds between a new first scene and the old one. */
+const NEW_ROOT_GAP = SECONDS_AXIS.gap;
+
+export type AddGenerated = { ok: true; tree: StoryTree; scenes: SceneMap; id: string } | { ok: false; error: string };
+
+/**
+ * Adds a next or prior scene beside `id`, spliced into the chain (never as a branch): a next scene goes
+ * between `id` and its first child, a prior scene between `id` and its parent, or above the first scene.
+ * The new scene starts from `id`'s references and holds the direction and prompt it will be generated with.
+ */
+export function addGenerated(
+  tree: StoryTree,
+  map: SceneMap,
+  id: string,
+  side: Side,
+  opts: { direction: Direction; prompt: string; useNeighbour: boolean },
+): AddGenerated {
+  const at = tree[id];
+  if (!at) return { ok: false, error: "Scene not found." };
+  if (Object.keys(tree).length >= MAX_SCENES) return { ok: false, error: `A walkthrough can have at most ${MAX_SCENES} scenes.` };
+  if (!frameOf(map, id)) return { ok: false, error: "Finish this scene's image first: the new scene is made from it." };
+
+  const before = side === "prior" ? (at.parentId ? tree[at.parentId] : undefined) : at; // the scene the new one comes after
+  const after = side === "prior" ? at : nextScene(tree, id); // the scene it leads into
+  let nextTree: StoryTree;
+  let created: string;
+
+  if (before && after) {
+    // Splice between two linked scenes: halfway, at least one second from each.
+    const lo = before.year;
+    const hi = after.year;
+    const mid = (lo + hi) / 2;
+    const year = [Math.round(mid), mid].find((y) => y - lo >= 1 && hi - y >= 1);
+    if (year === undefined) return { ok: false, error: "There is no room on the timeline between those two scenes: move one of them to leave a gap of at least 2 seconds." };
+    const made = insertOnEdge(tree, after.id, undefined, SECONDS_AXIS, year);
+    if (!made) return { ok: false, error: "Could not place the new scene." };
+    nextTree = { ...made.tree, [made.id]: { ...made.tree[made.id], text: "" } };
+    created = made.id;
+  } else if (before) {
+    // A next scene at the end of the route.
+    const made = addChild(tree, before.id, undefined, SECONDS_AXIS);
+    if (made.tree[made.id].year <= before.year) return { ok: false, error: `The timeline ends at ${formatClock(MAX_FILM_SECONDS)}: move this scene earlier to add another after it.` };
+    nextTree = { ...made.tree, [made.id]: { ...made.tree[made.id], text: "" } };
+    created = made.id;
+  } else {
+    // A prior scene above the first scene: it becomes the new root, a gap before the old one.
+    const lead = Math.max(0, at.year - NEW_ROOT_GAP);
+    const shift = NEW_ROOT_GAP - (at.year - lead); // 0 unless the first scene is closer than a gap to 0:00
+    const last = Math.max(...Object.values(tree).map((n) => n.year));
+    if (last + shift > MAX_FILM_SECONDS) return { ok: false, error: `Adding a scene before this one would push the film past ${formatClock(MAX_FILM_SECONDS)}: move the last scenes earlier first.` };
+    const moved: StoryTree = Object.fromEntries(Object.entries(tree).map(([k, n]) => [k, shift ? { ...n, year: n.year + shift } : n]));
+    created = newId();
+    moved[at.id] = { ...moved[at.id], parentId: created };
+    moved[created] = { id: created, parentId: null, text: "", year: lead, y: at.y };
+    nextTree = moved;
+  }
+
+  const useNeighbour = opts.useNeighbour && !!frameOf(map, neighbourOf(nextTree, created, side)?.id);
+  const fresh: SceneData = {
+    ...blankScene("generated"),
+    imagePrompt: opts.prompt.trim(),
+    references: [...sceneOf(map, id).references],
+    generated: { side, direction: opts.direction, useNeighbour },
+  };
+  return { ok: true, tree: nextTree, scenes: { ...map, [created]: fresh }, id: created };
 }
 
 /**
@@ -262,13 +383,39 @@ export function renderPrompt(p: { style: string; prompt: string; referenceCount:
     .join(" ");
 }
 
-/** The instruction for an in-between frame: image 1 comes before it, image 2 after. */
-export function inbetweenPrompt(p: { style: string; prompt: string }): string {
+/** The camera move from the source view to the new one for a next scene; from the new view to the source for a prior scene. */
+const MOVES: Record<Direction, string> = {
+  forward: "moves forward through the space, further along the same path",
+  "zoom-in": "zooms in, moving closer to a part of the view",
+  "zoom-out": "zooms out, pulling back to show more of the space",
+  "turn-left": "turns to the left",
+  "turn-right": "turns to the right",
+  custom: "",
+};
+
+/**
+ * The instruction for a next or prior frame. Image 1 is the source view, image 2 (when `useNeighbour`) the scene
+ * on the other side, and any references follow. The space must stay identical: only the camera moves.
+ */
+export function generatedPrompt(p: { style: string; prompt: string; spec: GeneratedSpec; referenceCount: number }): string {
+  const { side, direction, useNeighbour } = p.spec;
+  const move = MOVES[direction];
+  const firstRef = useNeighbour ? 3 : 2;
+  const user = p.prompt.trim();
   return [
-    "Image 1 is a frame of an interior walkthrough and image 2 is the frame that comes after it, in the same building.",
-    "Create the frame that sits between them: a continuous camera move from the first view toward the second, with the same architecture, materials, furniture and lighting, as one photorealistic interior photograph.",
+    "Image 1 is a frame of a continuous interior walkthrough, taken from one camera position in the building.",
+    side === "next"
+      ? `Create the very next frame of the same continuous shot${move ? `: the camera ${move}` : ""}.`
+      : `Create the frame that came immediately before image 1 in the same continuous shot${move ? `: from this earlier view the camera then ${move} to arrive at image 1` : ""}.`,
+    useNeighbour
+      ? side === "next"
+        ? "Image 2 is the frame that comes after the new one: the new view sits between image 1 and image 2, as one continuous camera move."
+        : "Image 2 is the frame that comes before the new one: the new view sits between image 2 and image 1, as one continuous camera move."
+      : null,
+    "It must look like the same moment in the same place: keep the architecture, materials, finishes, furniture, objects, colours, lighting, time of day and lens identical. Only the camera position and framing change, and anything newly revealed must follow the same design. Output one photorealistic interior photograph.",
+    p.referenceCount > 0 ? `Images ${firstRef} to ${firstRef + p.referenceCount - 1} are references for materials, colour and furnishing. Borrow their look, not their layout.` : null,
     p.style.trim() ? `Overall design intent: ${p.style.trim()}` : null,
-    p.prompt.trim() ? `What this in-between view shows: ${p.prompt.trim()}` : "Pick a natural halfway viewpoint.",
+    user ? `What this view shows, or how the camera moves: ${user}` : move ? null : "Pick a natural camera position.",
   ]
     .filter(Boolean)
     .join(" ");

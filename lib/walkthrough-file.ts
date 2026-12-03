@@ -3,7 +3,7 @@
 // them, so it stays small. Pure logic only, so it runs under node --test.
 
 import type { StoryNode, StoryTree } from "./storyline.ts";
-import { MAX_FILM_SECONDS, MAX_REFERENCES, MAX_SCENES, type ClipMode, type ComfyFile, type SceneData, type SceneMap, type SceneMode, type Upload } from "./walkthrough.ts";
+import { DIRECTIONS, MAX_FILM_SECONDS, MAX_REFERENCES, MAX_SCENES, generatedKey, type ClipMode, type ComfyFile, type Direction, type GeneratedSpec, type SceneData, type SceneMap, type SceneMode, type Side, type Upload } from "./walkthrough.ts";
 
 export const WALKTHROUGH_FILE_APP = "whatifstreet-walkthrough";
 export const WALKTHROUGH_FILE_VERSION = 1;
@@ -40,20 +40,33 @@ export function exportWalkthroughFile(data: WalkthroughFileData, now = new Date(
   );
 }
 
-const MODES: readonly SceneMode[] = ["whitebox", "rendered", "inbetween"];
+// "inbetween" is the old name of a scene generated from the scenes on either side of it; it is read as a generated next scene.
+const MODES: readonly string[] = ["whitebox", "rendered", "generated", "inbetween"];
+const SIDES: readonly Side[] = ["next", "prior"];
 const CLIP_MODES: readonly ClipMode[] = ["flf2v", "single"];
 
+function generatedSpec(v: unknown): GeneratedSpec {
+  const o = isObj(v) ? v : {};
+  return {
+    side: SIDES.includes(o.side as Side) ? (o.side as Side) : "next",
+    direction: DIRECTIONS.some((d) => d.id === o.direction) ? (o.direction as Direction) : "forward",
+    useNeighbour: o.useNeighbour === true,
+  };
+}
+
 function scene(id: string, v: unknown): SceneData {
-  if (!isObj(v) || !MODES.includes(v.mode as SceneMode)) throw new Error(`Scene "${id}" has an invalid type.`);
+  if (!isObj(v) || !MODES.includes(v.mode as string)) throw new Error(`Scene "${id}" has an invalid type.`);
   const s: SceneData = {
-    mode: v.mode as SceneMode,
+    mode: v.mode === "inbetween" ? "generated" : (v.mode as SceneMode),
     name: isStr(v.name) ? v.name : "",
     imagePrompt: isStr(v.imagePrompt) ? v.imagePrompt : "",
     references: Array.isArray(v.references) ? v.references.slice(0, MAX_REFERENCES).map((r) => upload(r, `A reference of scene "${id}"`)) : [],
   };
+  if (s.mode === "generated") s.generated = generatedSpec(v.mode === "inbetween" ? { side: "next", direction: "custom", useNeighbour: true } : v.generated);
   if (v.drawing) s.drawing = upload(v.drawing, `Scene "${id}"'s drawing`);
   if (isObj(v.render) && v.render.file) {
     s.render = { file: comfyFile(v.render.file, `Scene "${id}"'s render`), prompt: isStr(v.render.prompt) ? v.render.prompt : "", generatedAt: isNum(v.render.generatedAt) ? v.render.generatedAt : 0 };
+    if (isStr(v.render.from)) s.render.from = v.render.from;
   }
   if (v.video) s.video = comfyFile(v.video, `Scene "${id}"'s video`);
   if (isObj(v.videoMeta) && isStr(v.videoMeta.prompt) && isStr(v.videoMeta.from)) {
@@ -101,6 +114,11 @@ export function parseWalkthroughFile(text: string): WalkthroughFileData {
   if (raw.scenes !== undefined && !isObj(raw.scenes)) throw new Error("The scene data in the file is malformed.");
   for (const [id, v] of Object.entries(raw.scenes ?? {})) {
     if (tree[id]) scenes[id] = scene(id, v); // data for scenes that aren't in the tree is dropped
+  }
+  // A frame carried over from an old in-between scene counts as current: record what it is made from now.
+  for (const [id, v] of Object.entries(raw.scenes ?? {})) {
+    const s = scenes[id];
+    if (s?.mode === "generated" && s.render && !s.render.from && isObj(v) && v.mode === "inbetween") s.render.from = generatedKey(tree, scenes, id) ?? undefined;
   }
   return { style: isStr(raw.style) ? raw.style : "", tree, scenes, film: raw.film ? comfyFile(raw.film, "The final film") : null };
 }

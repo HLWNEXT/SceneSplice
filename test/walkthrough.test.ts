@@ -18,7 +18,10 @@ import {
   finalFrame,
   formatClock,
   gapSeconds,
-  inbetweenPrompt,
+  addGenerated,
+  generatedKey,
+  generatedPrompt,
+  generatedStale,
   newWalkthrough,
   promptOf,
   pruneScenes,
@@ -93,28 +96,131 @@ test("blockers say what is missing", () => {
   assert.match(sceneBlocker(tree, { [s2]: blankScene("rendered") }, s2)!, /rendered view/);
 });
 
-test("an in-between scene needs a finished scene before it and after it", () => {
+const gen = (side: "next" | "prior", useNeighbour = false, direction: "forward" | "custom" = "forward"): SceneData => ({ ...blankScene("generated"), generated: { side, direction, useNeighbour } });
+
+test("a next scene needs a finished scene before it, a prior scene one after it", () => {
   const { tree, ids } = line();
   const [a, mid, b] = ids;
-  const map: SceneMap = { [a]: rendered("a.png"), [mid]: blankScene("inbetween"), [b]: rendered("b.png") };
-  assert.equal(sceneBlocker(tree, map, mid), null);
-  assert.equal(canGenerate(tree, map, mid), true);
-  assert.match(sceneBlocker(tree, { ...map, [b]: blankScene("rendered") }, mid)!, /before it and after it/);
-  assert.match(sceneBlocker(tree, { ...map, [a]: whitebox("w.png") }, mid)!, /before it and after it/);
-  // The first scene has nothing before it; the last has nothing after it.
-  assert.match(sceneBlocker(tree, { ...map, [a]: blankScene("inbetween") }, a)!, /before it and after it/);
-  assert.match(sceneBlocker(tree, { ...map, [b]: blankScene("inbetween") }, b)!, /before it and after it/);
+  const next: SceneMap = { [a]: rendered("a.png"), [mid]: gen("next"), [b]: blankScene() };
+  assert.equal(sceneBlocker(tree, next, mid), null);
+  assert.equal(canGenerate(tree, next, mid), true);
+  assert.match(sceneBlocker(tree, { ...next, [a]: blankScene("rendered") }, mid)!, /next scene needs a finished scene before it/);
+  assert.match(sceneBlocker(tree, { ...next, [a]: gen("next") }, a)!, /before it/, "the first scene has nothing before it");
+
+  const prior: SceneMap = { [a]: blankScene(), [mid]: gen("prior"), [b]: rendered("b.png") };
+  assert.equal(sceneBlocker(tree, prior, mid), null);
+  assert.match(sceneBlocker(tree, { ...prior, [b]: blankScene("rendered") }, mid)!, /prior scene needs a finished scene after it/);
+  assert.match(sceneBlocker(tree, { ...prior, [b]: gen("prior") }, b)!, /after it/, "the last scene has nothing after it");
 });
 
-test("inserting on a link puts a scene between two, and an in-between scene can fill it", () => {
+test("a generated scene's key follows its source, and its neighbour only when the toggle is on", () => {
+  const { tree, ids } = line();
+  const [a, mid, b] = ids;
+  const map: SceneMap = { [a]: rendered("a.png"), [mid]: gen("next"), [b]: rendered("b.png") };
+  assert.equal(generatedKey(tree, map, mid), "input//a.png");
+  assert.equal(generatedKey(tree, { ...map, [mid]: gen("next", true) }, mid), "input//a.png+input//b.png");
+  assert.equal(generatedKey(tree, { ...map, [mid]: gen("prior") }, mid), "input//b.png", "a prior scene is made from the scene after it");
+  assert.equal(generatedKey(tree, { ...map, [a]: blankScene("rendered") }, mid), null);
+  // A neighbour with no frame is left out even with the toggle on.
+  assert.equal(generatedKey(tree, { ...map, [mid]: gen("next", true), [b]: blankScene("rendered") }, mid), "input//a.png");
+
+  const made: SceneMap = { ...map, [mid]: { ...gen("next"), render: { file: f("o.png", "output"), prompt: "p", generatedAt: 1, from: "input//a.png" } } };
+  assert.equal(generatedStale(tree, made, mid), false);
+  assert.equal(generatedStale(tree, { ...made, [a]: rendered("new.png") }, mid), true, "source replaced");
+  assert.equal(generatedStale(tree, { ...made, [mid]: { ...made[mid], generated: { side: "next", direction: "forward", useNeighbour: true } } }, mid), true, "toggle changed");
+  assert.equal(generatedStale(tree, { ...made, [mid]: { ...made[mid], render: { ...made[mid].render!, from: undefined } } }, mid), false, "no signature, nothing to compare");
+});
+
+test("a next scene is spliced in after the scene, between it and its child", () => {
+  const { tree, ids } = line();
+  const [s, a, b] = ids;
+  const map: SceneMap = { [a]: rendered("a.png"), [b]: rendered("b.png") };
+  const out = addGenerated({ ...tree, [a]: { ...tree[a], year: 4 }, [b]: { ...tree[b], year: 10 } }, map, a, "next", { direction: "zoom-in", prompt: " the fireplace ", useNeighbour: true });
+  assert.ok(out.ok);
+  if (!out.ok) return;
+  assert.equal(out.tree[out.id].parentId, a);
+  assert.equal(out.tree[b].parentId, out.id);
+  assert.equal(out.tree[out.id].year, 7);
+  assert.equal(out.tree[s].parentId, null);
+  const made = out.scenes[out.id];
+  assert.equal(made.mode, "generated");
+  assert.equal(made.imagePrompt, "the fireplace");
+  assert.deepEqual(made.generated, { side: "next", direction: "zoom-in", useNeighbour: true });
+  assert.equal(promptOf(out.tree[out.id]), "");
+  assert.equal(sceneBlocker(out.tree, out.scenes, out.id), null);
+});
+
+test("a next scene at the end of the route becomes a child, and starts from the source's references", () => {
+  const { tree, ids } = line();
+  const b = ids[2];
+  const map: SceneMap = { [b]: { ...rendered("b.png"), references: [up("r.png")] } };
+  const out = addGenerated(tree, map, b, "next", { direction: "forward", prompt: "", useNeighbour: true });
+  assert.ok(out.ok);
+  if (!out.ok) return;
+  assert.equal(out.tree[out.id].parentId, b);
+  assert.equal(out.tree[out.id].year, tree[b].year + SECONDS_AXIS.gap);
+  assert.deepEqual(out.scenes[out.id].references.map((r) => r.label), ["r.png"]);
+  assert.equal(out.scenes[out.id].generated?.useNeighbour, false, "no neighbour to steer towards");
+});
+
+test("a prior scene goes between a scene and its parent, or above the first scene", () => {
+  const { tree, ids } = line();
+  const [s, a, b] = ids;
+  const timed: StoryTree = { ...tree, [s]: { ...tree[s], year: 0 }, [a]: { ...tree[a], year: 8 }, [b]: { ...tree[b], year: 12 } };
+  const map: SceneMap = { [s]: rendered("s.png"), [a]: rendered("a.png"), [b]: rendered("b.png") };
+
+  const mid = addGenerated(timed, map, a, "prior", { direction: "zoom-out", prompt: "", useNeighbour: true });
+  assert.ok(mid.ok);
+  if (!mid.ok) return;
+  assert.equal(mid.tree[mid.id].parentId, s);
+  assert.equal(mid.tree[a].parentId, mid.id);
+  assert.equal(mid.tree[mid.id].year, 4);
+  assert.equal(mid.scenes[mid.id].generated?.useNeighbour, true, "the parent is the neighbour of a prior scene");
+  assert.equal(generatedKey(mid.tree, mid.scenes, mid.id), "input//a.png+input//s.png");
+
+  // Above the first scene: the old first scene is 0 s in, so everything moves later to leave a gap.
+  const top = addGenerated(timed, map, s, "prior", { direction: "forward", prompt: "", useNeighbour: true });
+  assert.ok(top.ok);
+  if (!top.ok) return;
+  assert.equal(top.tree[top.id].parentId, null);
+  assert.equal(top.tree[top.id].year, 0);
+  assert.equal(top.tree[s].parentId, top.id);
+  assert.equal(top.tree[s].year, SECONDS_AXIS.gap);
+  assert.equal(top.tree[b].year, 12 + SECONDS_AXIS.gap);
+  assert.equal(top.scenes[top.id].generated?.useNeighbour, false, "the first scene has no neighbour");
+  assert.equal(Object.values(top.tree).filter((n) => n.parentId === null).length, 1);
+
+  // A first scene already later than a gap just gets a new scene a gap before it, with nothing moved.
+  const late = addGenerated({ ...timed, [s]: { ...timed[s], year: 10 }, [a]: { ...timed[a], year: 20 }, [b]: { ...timed[b], year: 30 } }, map, s, "prior", { direction: "forward", prompt: "", useNeighbour: false });
+  assert.ok(late.ok);
+  if (late.ok) assert.deepEqual([late.tree[late.id].year, late.tree[s].year, late.tree[b].year], [6, 10, 30]);
+});
+
+test("adding a next or prior scene is refused when it cannot be made or placed", () => {
+  const { tree, ids } = line();
+  const [s, a, b] = ids;
+  const map: SceneMap = { [s]: rendered("s.png"), [a]: rendered("a.png"), [b]: rendered("b.png") };
+  const opts = { direction: "forward", prompt: "", useNeighbour: false } as const;
+  const bad = (r: ReturnType<typeof addGenerated>, re: RegExp) => assert.ok(!r.ok && re.test(r.error), r.ok ? "should have failed" : r.error);
+  bad(addGenerated(tree, { ...map, [a]: blankScene("rendered") }, a, "next", opts), /Finish this scene's image/);
+  bad(addGenerated(tree, map, "nope", "next", opts), /not found/);
+  const tight: StoryTree = { ...tree, [a]: { ...tree[a], year: 4 }, [b]: { ...tree[b], year: 5 } };
+  bad(addGenerated(tight, map, a, "next", opts), /no room/);
+  const end: StoryTree = { ...tree, [b]: { ...tree[b], year: MAX_FILM_SECONDS } };
+  bad(addGenerated(end, map, b, "next", opts), /timeline ends/);
+  bad(addGenerated(end, map, s, "prior", opts), /past 5:00/);
+  let full: StoryTree = tree;
+  for (let i = Object.keys(full).length; i < MAX_SCENES; i++) full = { ...full, [`x${i}`]: { id: `x${i}`, parentId: b, text: "", year: 20, y: i * 200 } };
+  bad(addGenerated(full, map, a, "next", opts), /at most 24/);
+});
+
+test("inserting on a link puts a scene between two", () => {
   const { tree, ids } = line();
   const [a, , b] = ids;
   const direct = connect(tree, a, b); // a -> b, skipping the middle scene
   const out = insertOnEdge(direct, b)!;
   assert.equal(out.tree[b].parentId, out.id);
   assert.equal(out.tree[out.id].parentId, a);
-  const map: SceneMap = { [a]: rendered("a.png"), [out.id]: blankScene("inbetween"), [b]: rendered("b.png") };
-  assert.equal(sceneBlocker(out.tree, map, out.id), null);
 });
 
 test("a clip needs both frames, and goes stale when either changes or the link does", () => {
@@ -212,8 +318,19 @@ test("prompts carry the scene text, style and how many references there are", ()
   assert.doesNotMatch(renderPrompt({ style: "", prompt: "x", referenceCount: 0 }), /references for materials/);
   assert.doesNotMatch(renderPrompt({ style: " ", prompt: "x", referenceCount: 0 }), /design intent/);
 
-  assert.match(inbetweenPrompt({ style: "", prompt: "" }), /halfway viewpoint/);
-  assert.match(inbetweenPrompt({ style: "", prompt: "the stair landing" }), /stair landing/);
+  const spec = (side: "next" | "prior", direction: "forward" | "zoom-in" | "custom", useNeighbour = false) => ({ side, direction, useNeighbour });
+  const next = generatedPrompt({ style: "warm", prompt: "the fireplace", spec: spec("next", "zoom-in"), referenceCount: 0 });
+  assert.match(next, /very next frame[\s\S]*zooms in/);
+  assert.match(next, /identical/);
+  assert.match(next, /warm/);
+  assert.match(next, /the fireplace/);
+  assert.doesNotMatch(next, /Image 2|references/);
+  const prior = generatedPrompt({ style: "", prompt: "", spec: spec("prior", "forward", true), referenceCount: 2 });
+  assert.match(prior, /came immediately before image 1[\s\S]*moves forward/);
+  assert.match(prior, /Image 2 is the frame that comes before the new one/);
+  assert.match(prior, /Images 3 to 4 are references/);
+  assert.match(generatedPrompt({ style: "", prompt: "", spec: spec("next", "custom"), referenceCount: 0 }), /Pick a natural camera position/);
+  assert.doesNotMatch(generatedPrompt({ style: "", prompt: "", spec: spec("next", "forward"), referenceCount: 0 }), /Pick a natural/);
 });
 
 test("the video request leads with the user's animation prompt, for one frame or two", () => {
@@ -347,6 +464,31 @@ test("a walkthrough file round-trips, and a bad one says why", () => {
   assert.deepEqual(lean.scenes, {});
   assert.equal(lean.style, "");
   assert.equal(lean.film, null);
+
+  // A generated scene keeps its spec and the signature of what it was made from.
+  const g: SceneMap = { [a]: rendered("a.png"), [b]: { ...gen("prior", true, "custom"), render: { file: f("g.png", "output"), prompt: "p", generatedAt: 1, from: "k" } } };
+  const gBack = parseWalkthroughFile(exportWalkthroughFile({ style: "", tree, scenes: g, film: null }));
+  assert.deepEqual(gBack.scenes, g);
+});
+
+test("an old in-between scene loads as a generated next scene that uses its neighbour, with its frame kept as current", () => {
+  const { tree, ids } = line();
+  const [a, mid, b] = ids;
+  const scenes: SceneMap = {
+    [a]: rendered("a.png"),
+    [mid]: { ...blankScene("whitebox"), imagePrompt: "the landing", render: { file: f("mid.png", "output"), prompt: "p", generatedAt: 1 } },
+    [b]: rendered("b.png"),
+  };
+  const old = JSON.parse(exportWalkthroughFile({ style: "", tree, scenes, film: null }));
+  old.scenes[mid].mode = "inbetween";
+  const back = parseWalkthroughFile(JSON.stringify(old));
+  const m = back.scenes[mid];
+  assert.equal(m.mode, "generated");
+  assert.deepEqual(m.generated, { side: "next", direction: "custom", useNeighbour: true });
+  assert.equal(m.imagePrompt, "the landing");
+  assert.equal(m.render?.from, "input//a.png+input//b.png");
+  assert.equal(generatedStale(back.tree, back.scenes, mid), false);
+  assert.equal(sceneBlocker(back.tree, back.scenes, mid), null);
 });
 
 test("image workflow: image 1 is the one being edited, the rest batch in as references", () => {
